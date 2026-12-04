@@ -8,8 +8,9 @@
 // Model: a logistic breakout-probability score fitted on the kit's 12 public
 // practice snapshots (p01-p12, 68 breakouts among 2,325 eligible games).
 // Leave-one-snapshot-out validation of this exact model + decision rule:
-// mean checker score 0.625, 8/12 practice cases at or above the 0.4 bar
-// (full-fit mean 0.644). Naive baselines on the same cases score 0.03-0.06.
+// mean checker score 0.630, 10/12 practice cases at or above the 0.4 bar
+// (full-fit mean 0.626, 10/12 at or above the bar; dev total 84/100).
+// Naive baselines on the same cases score 0.03-0.06.
 //
 // What the model learned (see BUILD.md in the bounty workdir for the full
 // record):
@@ -41,21 +42,21 @@ import { basename, join } from "node:path";
 // mono, log_cover, drift, log_nact, accel.
 // ---------------------------------------------------------------------------
 const W = [
-  0.848690728464, -0.06957345114, 0.299127249064, 0.220173534661,
-  0.363322296873, 0.183248769178, 0.377240719751, -0.055504173896,
-  0.300294475991, 0.386392259698, -0.378000931379, -0.418257502262,
+  0.858728608174, -0.11155420842, 0.302772207325, 0.317086283986,
+  0.362529479622, 0.189613781048, 0.365470709075, -0.084848377594,
+  0.266085489809, 0.387212018682, -0.235925699163, -0.356414438972,
 ];
 const MU = [
   -1.280700028086, 0.30874260571, 0.008119638591, -1.551636308642,
   0.052467210006, 1.389870967742, 0.0355335454, 0.516476829025,
-  -1.460369340475, 1.098379617775, 1.02202277483, 0.267828303064,
+  -1.460369340475, 1.098379617775, 1.050606823964, 0.267828303064,
 ];
 const SD = [
   0.835302148179, 0.255958260135, 0.056853277669, 0.686942306851,
   0.029846974927, 0.77481357072, 0.289062650567, 0.199233910756,
-  0.703033724704, 0.229767604984, 0.270122631032, 0.429999891558,
+  0.703033724704, 0.229767604984, 0.190640131974, 0.429999891558,
 ];
-const BIAS = -4.515256520299;
+const BIAS = -4.508480458381;
 
 // Decision rule (tuned by leave-one-snapshot-out validation).
 const PROB_THRESHOLD = 0.1; // emit only games with p(breakout) >= 0.10
@@ -207,6 +208,13 @@ function features(g: Game, drift: number): number[] {
   );
   const accel = (last7 - first7) / (sum14 + 1);
 
+  // Active-day count, floored at 4: a game with only 1-3 days of history
+  // carries almost no signal, and the raw log count would reward it —
+  // the fitted weight on this feature is negative, so an un-floored
+  // 1-day history scored as strong evidence for a breakout. Four active
+  // days is the floor the leave-one-snapshot-out validation supports.
+  const logNAct = Math.log10(Math.max(nAct, 4));
+
   return [
     logProj,
     r2S,
@@ -218,7 +226,7 @@ function features(g: Game, drift: number): number[] {
     mono,
     logCover,
     drift,
-    Math.log10(Math.max(nAct, 1)),
+    logNAct,
     accel,
   ];
 }
