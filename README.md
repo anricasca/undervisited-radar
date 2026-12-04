@@ -1,0 +1,33 @@
+# Undervisited Radar
+
+A breakout forecaster for make.fun's **"Undervisited Radar: Rank the Next Roblox Breakout"** bounty ($500 in USDC).
+
+The program reads one snapshot of Roblox game records (`{"snapshot_date", "games": [...]}`) from `/input/<id>.in` and writes a ranked shortlist of the games under 25,000 total visits most likely to pass 100,000 visits within the following 30 days to `/output/<id>.out` — at most 10 ids, likeliest first, or an empty list when nothing looks like a breakout.
+
+## How it works
+
+`main.ts` (Node 22, no dependencies, no network, deterministic) scores every eligible game with a logistic breakout-probability model fitted on the kit's 12 public practice snapshots (68 breakouts among 2,325 eligible games):
+
+- **Active-window growth**: the log-linear growth slope is fitted on the game's active (non-zero) days only, so a new launch's leading zeros don't fake a trend. One-day spikes are capped at 3× the median active day, and the slope is shrunk toward zero when a game has only 2–4 active days (a 2-point fit is noise).
+- **30-day projection**: the fitted slope projects the next 30 days; the projection is compared with the visits still needed to reach 100,000.
+- **Staying power**: favorites share and session length, plus momentum (last-3 vs first-3 active days), monotonicity, and the recent daily rate vs the required rate.
+- **Age**: no breakout in the practice set is older than 60 days.
+- **Nothing-week guard**: the platform drift (established games' last-3-days vs first-3-days visits) separates week kinds — nothing-weeks drift 0.85–0.88, breakout weeks 0.98–1.57. Below a drift of 0.93 the entry emits an empty list (any pick on a nothing-week scores 0).
+- **Pick count**: in a flat/quiet week (drift < 1.15) at most 5 picks are emitted, since with only 2–4 breakouts a long list dilutes the DCG score; in a viral week (drift ≥ 1.15) up to 10.
+
+## Validation
+
+Leave-one-snapshot-out validation of this exact model and decision rule on the 12 practice snapshots: **mean checker score 0.625, 8/12 cases at or above the 0.4 bar** (full-fit mean 0.644). Naive baselines on the same cases (last-day visits, total visits, 14-day total) score 0.03–0.06.
+
+Per-case practice scores (kit checker, bar 0.4): ex1 1.00, p01 0.15, p02 0.34, p03 0.77, p04 0.36, p05 0.55, p06 0.50, p07 0.46, p08 0.87, p09 0.73, p10 1.00, p11 1.00, p12 1.00 — 76/100 dev points. Runtime ≈ 0.2 s per case (cap 2 s).
+
+## Run it
+
+```sh
+node main.ts            # reads /input/*.in, writes /output/*.out
+node main.ts in.json out.json   # explicit paths (local testing)
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
