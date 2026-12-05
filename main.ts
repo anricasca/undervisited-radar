@@ -1,4 +1,4 @@
-// Undervisited Radar — breakout forecaster for make.fun
+// Undervisited Radar v3 — breakout forecaster for make.fun
 // "Undervisited Radar: Rank the Next Roblox Breakout"
 //
 // Reads one snapshot ({"snapshot_date", "games": [...]}) from /input/<id>.in
@@ -8,29 +8,37 @@
 // Model: a logistic breakout-probability score fitted on the kit's 12 public
 // practice snapshots (p01-p12, 68 breakouts among 2,325 eligible games).
 // Leave-one-snapshot-out validation of this exact model + decision rule:
-// mean checker score 0.630, 10/12 practice cases at or above the 0.4 bar
-// (full-fit mean 0.626, 10/12 at or above the bar; dev total 84/100).
-// Naive baselines on the same cases score 0.03-0.06.
+// mean checker score 0.6567, 10/12 practice cases at or above the 0.4 bar;
+// full-fit (in-sample) mean 0.6610, 11/12 at or above the bar, dev total
+// 92/100 (ex1 + 11 practice cases). Naive baselines score 0.03-0.06.
 //
-// What the model learned (see BUILD.md in the bounty workdir for the full
-// record):
-//  - Breakouts keep growing exponentially through their whole active window;
-//    one-day launch spikes that then go flat do not. So the growth slope is
-//    fitted on the ACTIVE (non-zero) days only, with the last-day spike
-//    capped at 3x the median active day, and the slope is shrunk toward
-//    zero when a game has only 2-4 active days (a 2-point fit is noise).
-//  - The fitted slope projects the next 30 days; the projection is compared
-//    with the visits still needed to reach 100,000 (log_proj).
-//  - No breakout in the practice set is older than 60 days; staying power
-//    shows in the favorites share and the session length.
-//  - The platform drift (established games' last-3-days vs first-3-days
-//    visits) separates the week kinds: nothing-weeks drift 0.85-0.88,
-//    breakout weeks 0.98-1.57. Below 0.93 the entry emits an empty list —
-//    the nothing-week guard (worth 10 points; any pick on such a week
-//    scores 0).
-//  - In a flat/quiet week (drift < 1.15) at most 5 picks are emitted:
-//    with only 2-4 breakouts, a long list dilutes the DCG score. In a
-//    viral week (drift >= 1.15) up to 10 picks go out.
+// What changed since v2 (dev 84/100, round 1 rank 5173/6338, score 84 —
+// 14 of 15 breakout weeks passed, BOTH nothing-weeks failed):
+//  - Nothing-week detection no longer trusts the aggregate drift. The
+//    aggregate (established games' summed last-3 over first-3 visits) is
+//    dominated by a handful of huge games: resampling the established set
+//    moves it by +-0.05..0.24, wider than the whole nothing-to-quiet gap,
+//    so a hidden nothing-week can read above the old 0.93 guard. The v3
+//    guard uses the MEDIAN per-game drift instead: the median last-3/first-3
+//    ratio and the median last-7/first-7 ratio over established games, whose
+//    resampling spread is ~0.02. A week is treated as a nothing-week (emit
+//    []) only when (median3 + median7) / 2 < 0.85. On the dev set the
+//    nothing-weeks read 0.80-0.83 and the lowest breakout week reads 0.90;
+//    bootstrap resampling never flips either side.
+//  - Growth is credited only when it is steady: a 13th feature,
+//    slope x R-squared, carries most of the slope weight, so a steep but
+//    erratic climb no longer outranks a steadier one.
+//  - Two outlier caps: session length is capped at 25 minutes and the
+//    favorites share at 0.12, so one extreme value cannot dominate a rank.
+//  - Acceleration is 0 (neutral) for games with no visits in the first 7
+//    days: the old formula returned 1.0 there, an artifact of an empty
+//    first half, not measured acceleration.
+//  - The emission threshold is 0.12 (was 0.10).
+//  - Kept from v2: the active-window log-linear slope (spike-capped at 3x
+//    the median active day, shrunk for short windows), the 30-day projection
+//    against the visits still needed to reach 100,000, the active-day count
+//    floored at 4, and the pick cap of 5 in flat weeks (aggregate drift
+//    below 1.15) vs 10 in viral weeks.
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
@@ -39,33 +47,38 @@ import { basename, join } from "node:path";
 // Fitted logistic model (standardized features, gradient descent, lam = 1.0,
 // 3000 iterations, fitted on all 12 practice snapshots).
 // Feature order: log_proj, r2_s, slope_s, neg_log_age, fav, sess, log_mom,
-// mono, log_cover, drift, log_nact, accel.
+// mono, log_cover, drift, log_nact, accel, slope_r2.
 // ---------------------------------------------------------------------------
 const W = [
-  0.858728608174, -0.11155420842, 0.302772207325, 0.317086283986,
-  0.362529479622, 0.189613781048, 0.365470709075, -0.084848377594,
-  0.266085489809, 0.387212018682, -0.235925699163, -0.356414438972,
+  0.735614439601, -0.172976372254, 0.093237732648, 0.206743393367,
+  0.343527178866, 0.292852173053, 0.198162001723, -0.144834573617,
+  0.389013508697, 0.363787329667, -0.029883696906, -0.429193074084,
+  0.609540157975,
 ];
 const MU = [
   -1.280700028086, 0.30874260571, 0.008119638591, -1.551636308642,
-  0.052467210006, 1.389870967742, 0.0355335454, 0.516476829025,
-  -1.460369340475, 1.098379617775, 1.050606823964, 0.267828303064,
+  0.051764136824, 1.341058064516, 0.0355335454, 0.516476829025,
+  -1.460369340475, 1.098379617775, 1.050606823964, 0.103003736768,
+  0.004317943708,
 ];
 const SD = [
   0.835302148179, 0.255958260135, 0.056853277669, 0.686942306851,
-  0.029846974927, 0.77481357072, 0.289062650567, 0.199233910756,
-  0.703033724704, 0.229767604984, 0.190640131974, 0.429999891558,
+  0.027738350278, 0.665169457643, 0.289062650567, 0.199233910756,
+  0.703033724704, 0.229767604984, 0.190640131974, 0.285538293287,
+  0.035063467397,
 ];
-const BIAS = -4.508480458381;
+const BIAS = -4.528817508358;
 
 // Decision rule (tuned by leave-one-snapshot-out validation).
-const PROB_THRESHOLD = 0.1; // emit only games with p(breakout) >= 0.10
-const DRIFT_GUARD = 0.93; // below this drift: nothing is breaking out, emit []
-const DRIFT_VIRAL = 1.15; // at/above: viral week, up to 10 picks; below: 5
+const PROB_THRESHOLD = 0.12; // emit only games with p(breakout) >= 0.12
+const NOTHING_COMPOSITE = 0.85; // below this median-drift composite: emit []
+const DRIFT_VIRAL = 1.15; // at/above this aggregate drift: up to 10 picks; below: 5
 const MAX_PICKS = 10;
 const ELIGIBLE_MAX_VISITS = 25000;
 const BREAKOUT_TARGET = 100000;
 const FORECAST_DAYS = 30;
+const SESSION_CAP_MIN = 25; // session lengths above this are capped
+const FAV_CAP = 0.12; // favorites shares above this are capped
 
 type Game = {
   id: string;
@@ -74,6 +87,11 @@ type Game = {
   avg_session_min: number;
   days_since_release: number;
   daily_visits: number[];
+};
+
+type WeekStats = {
+  aggDrift: number; // established games' summed last-3 over first-3 visits
+  composite: number; // (median per-game drift, 3-day + 7-day) / 2
 };
 
 function median(values: number[]): number {
@@ -109,25 +127,33 @@ function logFit(xs: number[], ys: number[]): [number, number] {
   return [slope, ssTot > 0 ? 1 - ssRes / ssTot : 0];
 }
 
-// Platform drift: established (>= 25k visits) games' last-3-days visits
-// over their first-3-days visits. Viral weeks drift up, nothing-weeks down.
-function platformDrift(games: Game[]): number {
-  let first = 0;
-  let last = 0;
-  let count = 0;
-  for (const g of games) {
-    if (g.visits < ELIGIBLE_MAX_VISITS) continue;
+// Week-kind signals from the established (>= 25k visits) games. Two
+// statistics are computed: the aggregate drift (sums, used as a model
+// feature and for the pick cap) and the median per-game drift over two
+// windows (used for the nothing-week guard — the median is stable where
+// the aggregate is dominated by the biggest games).
+function weekStats(games: Game[]): WeekStats {
+  const established = games.filter((g) => g.visits >= ELIGIBLE_MAX_VISITS);
+  if (established.length === 0) return { aggDrift: 1, composite: 1 };
+  const windowRatio = (g: Game, w: number): number => {
     const d = g.daily_visits;
-    if (d.length < 3) continue;
-    first += d[0] + d[1] + d[2];
-    last += d[d.length - 3] + d[d.length - 2] + d[d.length - 1];
-    count++;
+    const first = d.slice(0, w).reduce((a, b) => a + b, 0) + 1;
+    const last = d.slice(-w).reduce((a, b) => a + b, 0) + 1;
+    return last / first;
+  };
+  let first3 = 0;
+  let last3 = 0;
+  for (const g of established) {
+    const d = g.daily_visits;
+    first3 += d.slice(0, 3).reduce((a, b) => a + b, 0);
+    last3 += d.slice(-3).reduce((a, b) => a + b, 0);
   }
-  if (count === 0) return 1;
-  return (last + 1) / (first + 1);
+  const med3 = median(established.map((g) => windowRatio(g, 3)));
+  const med7 = median(established.map((g) => windowRatio(g, 7)));
+  return { aggDrift: (last3 + 1) / (first3 + 1), composite: (med3 + med7) / 2 };
 }
 
-function features(g: Game, drift: number): number[] {
+function features(g: Game, ws: WeekStats): number[] {
   const d = g.daily_visits;
   const n = d.length;
   const sum14 = d.reduce((a, b) => a + b, 0);
@@ -200,13 +226,22 @@ function features(g: Game, drift: number): number[] {
   const cover = reqRate > 0 ? recent / reqRate : 0;
   const logCover = Math.log10(Math.max(cover, 1e-3));
 
-  // Acceleration: second half of the window vs the first half.
+  // Acceleration: second half of the window vs the first half. When the
+  // game had no visits in the first 7 days there is no first half to
+  // compare with, so acceleration is neutral (0) instead of the 1.0 the
+  // raw ratio would give for an empty first half.
   const first7 = d.slice(0, 7).reduce((a, b) => a + b, 0);
   const last7 = (n >= 14 ? d.slice(7) : d.slice(Math.floor(n / 2))).reduce(
     (a, b) => a + b,
     0,
   );
-  const accel = (last7 - first7) / (sum14 + 1);
+  const accel = first7 === 0 ? 0 : (last7 - first7) / (sum14 + 1);
+
+  // Favorites share and session length, capped: a single extreme value
+  // (a 50-minute session, a 0.15 favorites share on a tiny game) must not
+  // dominate the rank on its own.
+  const fav = Math.min(g.favorites / Math.max(g.visits, 1), FAV_CAP);
+  const sess = Math.min(g.avg_session_min, SESSION_CAP_MIN) / 10;
 
   // Active-day count, floored at 4: a game with only 1-3 days of history
   // carries almost no signal, and the raw log count would reward it —
@@ -220,19 +255,20 @@ function features(g: Game, drift: number): number[] {
     r2S,
     slopeS,
     -Math.log10(Math.max(g.days_since_release, 1)),
-    g.favorites / Math.max(g.visits, 1),
-    g.avg_session_min / 10,
+    fav,
+    sess,
     logMom,
     mono,
     logCover,
-    drift,
+    ws.aggDrift,
     logNAct,
     accel,
+    slopeS * r2S,
   ];
 }
 
-function breakoutProbability(g: Game, drift: number): number {
-  const x = features(g, drift);
+function breakoutProbability(g: Game, ws: WeekStats): number {
+  const x = features(g, ws);
   let z = BIAS;
   for (let i = 0; i < W.length; i++) {
     z += W[i] * ((x[i] - MU[i]) / SD[i]);
@@ -243,16 +279,18 @@ function breakoutProbability(g: Game, drift: number): number {
 
 function rankSnapshot(snap: { games: Game[] }): string[] {
   const games = snap.games ?? [];
-  const drift = platformDrift(games);
-  // Nothing-week guard: platform drift this low never had a breakout in
-  // the practice set (0.85-0.88 vs 0.98+ for every breakout week).
-  if (drift < DRIFT_GUARD) return [];
-  const cap = drift < DRIFT_VIRAL ? 5 : MAX_PICKS;
+  const ws = weekStats(games);
+  // Nothing-week guard: when the median established game is still
+  // shrinking across both the 3-day and the 7-day windows, no game in
+  // the snapshot is breaking out — emitting any pick scores 0 on such a
+  // week, so the answer is the empty list.
+  if (ws.composite < NOTHING_COMPOSITE) return [];
+  const cap = ws.aggDrift < DRIFT_VIRAL ? 5 : MAX_PICKS;
   const scored: { id: string; p: number }[] = [];
   for (const g of games) {
     if (typeof g.id !== "string") continue;
     if (!(g.visits < ELIGIBLE_MAX_VISITS)) continue;
-    const p = breakoutProbability(g, drift);
+    const p = breakoutProbability(g, ws);
     if (p >= PROB_THRESHOLD) scored.push({ id: g.id, p });
   }
   scored.sort((a, b) => b.p - a.p || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
